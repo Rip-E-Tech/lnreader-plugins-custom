@@ -3,25 +3,19 @@ import { Plugin } from '@/types/plugin';
 import { load as parseHTML } from 'cheerio';
 import { NovelStatus } from '@libs/novelStatus';
 
-/**
- * Ragnar Scans (Turkish) - ragnarscans2.com
- * Put at: plugins/turkish/ragnarscans.ts
- * Icon at: public/static/src/tr/ragnarscans/icon.png
- *
- * Site layout (observed):
- *   list:     /novel/ , /novel/page/N/
- *   novel:    /novel/<slug>/
- *   chapter:  /novel/<slug>/bolum-<N>/
- */
 class RagnarScans implements Plugin.PluginBase {
   id = 'ragnarscans';
   name = 'Ragnar Scans';
   icon = 'src/tr/ragnarscans/icon.png';
   site = 'https://ragnarscans2.com';
-  version = '1.0.7';
+  version = '1.1.0';
 
   private toPath(href: string): string {
-    return href.replace(this.site, '');
+    const value = (href || '').trim();
+    if (!value) return '';
+    const withoutOrigin = value.replace(/^https?:\/\/[^/]+/i, '');
+    const path = withoutOrigin.split(/[?#]/, 1)[0];
+    return path.startsWith('/') ? path : `/${path}`;
   }
 
   private parseList(html: string): Plugin.NovelItem[] {
@@ -32,43 +26,50 @@ class RagnarScans implements Plugin.PluginBase {
     $('a[href*="/novel/"]').each((_, el) => {
       const a = $(el);
       const href = this.toPath(a.attr('href') || '');
-      // only /novel/<slug>/ (not /novel/page/2/ or chapter links)
-      if (!/^\/novel\/[^/]+\/$/.test(href) || href.startsWith('/novel/page/')) {
+
+      if (
+        !/^\/novel\/[^/]+\/?$/.test(href) ||
+        href.startsWith('/novel/page/')
+      ) {
         return;
       }
+
       const img = a.find('img').first();
       if (!img.length || seen.has(href)) return;
 
       const cover =
         img.attr('data-src') || img.attr('data-lazy-src') || img.attr('src');
-      let name = (img.attr('alt') || a.attr('title') || a.text() || '')
+
+      const name = (img.attr('alt') || a.attr('title') || a.text() || '')
         .replace(/için kapak görseli/i, '')
         .replace(/\s+/g, ' ')
         .trim();
+
       if (!name) return;
 
-      seen.add(href);
-      novels.push({ name, path: href, cover });
+      const novelPath = href.endsWith('/') ? href : `${href}/`;
+      seen.add(novelPath);
+      novels.push({ name, path: novelPath, cover });
     });
+
     return novels;
   }
 
   async popularNovels(
     pageNo: number,
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     _options: Plugin.PopularNovelsOptions,
   ): Promise<Plugin.NovelItem[]> {
     const url =
-      pageNo > 1
-        ? `${this.site}/novel/page/${pageNo}/`
-        : `${this.site}/novel/`;
+      pageNo > 1 ? `${this.site}/novel/page/${pageNo}/` : `${this.site}/novel/`;
+
     const html = await fetchApi(url).then(r => r.text());
     return this.parseList(html);
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const url = this.site + novelPath;
-    const html = await fetchApi(url).then(r => r.text());
+    const res = await fetchApi(url);
+    const html = await res.text();
     const $ = parseHTML(html);
 
     const novel: Plugin.SourceNovel = {
@@ -77,25 +78,28 @@ class RagnarScans implements Plugin.PluginBase {
       cover: $('meta[property="og:image"]').attr('content'),
     };
 
-    // Summary: text under the "Özet" heading
     const ozet = $('h2')
       .filter((_, el) => $(el).text().trim() === 'Özet')
       .first();
+
     if (ozet.length) {
       const parts: string[] = [];
       let node = ozet.next();
-      // collect until the next heading
+
       while (node.length && !/^h[1-6]$/i.test(node.prop('tagName') || '')) {
         parts.push(node.text().trim());
         node = node.next();
       }
+
       novel.summary = parts.filter(Boolean).join('\n\n');
     }
+
     if (!novel.summary) {
       novel.summary = $('meta[property="og:description"]').attr('content');
     }
 
     const bodyText = $('body').text();
+
     if (/Tamamland/i.test(bodyText) && !/Devam Edi/i.test(bodyText)) {
       novel.status = NovelStatus.Completed;
     } else if (/Devam Edi/i.test(bodyText)) {
@@ -103,64 +107,144 @@ class RagnarScans implements Plugin.PluginBase {
     }
 
     const genres: string[] = [];
+
     $('a[href*="/genre/"]').each((_, el) => {
       const g = $(el).text().trim();
       if (g && !genres.includes(g)) genres.push(g);
     });
+
     if (genres.length) novel.genres = genres.join(',');
 
-    // Chapters: URLs are /bolum-<N>/, so build 1..max from the highest seen.
-    const slug = novelPath.replace(/\/+$/, '').split('/').pop();
-    const re = new RegExp(`/novel/${slug}/bolum-(\\d+)/?$`);
-    let max = 0;
+    const chapters: Plugin.ChapterItem[] = [];
+    const seenChapters = new Set<string>();
+
     $('a[href*="/bolum-"]').each((_, el) => {
-      const m = ($(el).attr('href') || '').match(re);
-      if (m) max = Math.max(max, parseInt(m[1], 10));
+      const a = $(el);
+      const href = this.toPath(a.attr('href') || '');
+      const match = href.match(/\/bolum-(\d+(?:[.,]\d+)?)(?:\/|$)/i);
+
+      if (!href || !match || !href.includes('/novel/')) return;
+      if (seenChapters.has(href)) return;
+
+      const number = Number(match[1].replace(',', '.'));
+      const label = a.text().replace(/\s+/g, ' ').trim();
+
+      seenChapters.add(href);
+
+      chapters.push({
+        name: label || `Bölüm ${number}`,
+        path: href.endsWith('/') ? href : `${href}/`,
+        chapterNumber: Number.isFinite(number) ? number : undefined,
+      });
     });
 
-    const chapters: Plugin.ChapterItem[] = [];
-    for (let i = 1; i <= max; i++) {
-      chapters.push({
-        name: `Bölüm ${i}`,
-        path: `/novel/${slug}/bolum-${i}/`,
-        chapterNumber: i,
-      });
+    chapters.sort((a, b) => (a.chapterNumber ?? 0) - (b.chapterNumber ?? 0));
+
+    if (!chapters.length) {
+      throw new Error(
+        'Bolum bulunamadi: http=' +
+          res.status +
+          ' baslik=' +
+          ($('title').first().text() || '').slice(0, 60) +
+          ' uzunluk=' +
+          html.length,
+      );
     }
+
     novel.chapters = chapters;
     return novel;
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
-    const raw = String(chapterPath || '');
-    const i = raw.indexOf('/novel/');
-    if (i < 0) throw new Error('Gecersiz bolum yolu: ' + raw);
-    const html = await fetchApi(this.site + raw.slice(i)).then(r => r.text());
-    const $ = parseHTML(html);
+    const path = this.toPath(String(chapterPath || ''));
 
-    // Known chapter body box
-    const box = $('#chapter-content');
-    if (box.length) {
-      box.find('script, style, ins, iframe, noscript, form, button').remove();
-      const h = box.html();
-      if (h) return h;
+    if (!path.includes('/novel/') || !path.includes('/bolum-')) {
+      throw new Error('Gecersiz bolum yolu: ' + chapterPath);
     }
 
-    // Fallback if the site layout changed: box with the most <p> children,
-    // ignoring comment sections.
-    $('script, style, ins, iframe, noscript, form, nav, header, footer').remove();
-    $('[id*="comment"], [class*="comment"]').remove();
-    let best: any = null;
-    let bestCount = 0;
-    $('div, article, section, main').each((_, el) => {
-      const count = $(el).children('p').length;
-      if (count > bestCount) {
-        bestCount = count;
-        best = $(el);
+    const res = await fetchApi(this.site + path);
+    const html = await res.text();
+    const $ = parseHTML(html);
+
+    $(
+      'script, style, noscript, ins, iframe, form, button, nav, header, footer',
+    ).remove();
+    $(
+      '[class*="share"], [id*="share"], [class*="social"], [id*="social"]',
+    ).remove();
+    $(
+      '[class*="comment"], [id*="comment"], [class*="related"], [id*="related"]',
+    ).remove();
+
+    const contentSelectors = [
+      '#chapter-content',
+      '.chapter-content',
+      '.reading-content',
+      '.reading-area',
+      '.reading-container',
+      '.entry-content',
+      '.post-content',
+      '.chapter-body',
+      '.text-left',
+      'article',
+      'main',
+    ];
+
+    for (const selector of contentSelectors) {
+      const candidate = $(selector).first();
+      if (!candidate.length) continue;
+
+      const text = candidate.text().replace(/\s+/g, ' ').trim();
+      const paragraphs = candidate.find('p').length;
+
+      if (
+        text.length > 200 &&
+        (paragraphs >= 1 || selector === '#chapter-content')
+      ) {
+        return candidate.html() || '';
+      }
+    }
+
+    let bestHtml = '';
+    let bestScore = 0;
+
+    $('div, section').each((_, el) => {
+      const candidate = $(el);
+      const text = candidate.text().replace(/\s+/g, ' ').trim();
+      const paragraphs = candidate.find('p').length;
+
+      if (text.length < 200 || text.length > 100000 || paragraphs < 2) return;
+
+      const score = paragraphs * 100 + Math.min(text.length, 20000);
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestHtml = candidate.html() || '';
       }
     });
-    if (best && bestCount >= 3) return best.html() || '';
 
-    throw new Error('Bolum metni bulunamadi (site yapisi degismis olabilir)');
+    if (bestHtml) return bestHtml;
+
+    const title = $('title')
+      .first()
+      .text()
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    const bodyText = $('body').text().replace(/\s+/g, ' ').trim();
+
+    throw new Error(
+      'Bolum metni bulunamadi: http=' +
+        res.status +
+        ' baslik=' +
+        title +
+        ' uzunluk=' +
+        html.length +
+        ' p=' +
+        $('p').length +
+        ' govde=' +
+        bodyText.slice(0, 180),
+    );
   }
 
   async searchNovels(
@@ -170,7 +254,7 @@ class RagnarScans implements Plugin.PluginBase {
     const page = pageNo > 1 ? `page/${pageNo}/` : '';
     const url = `${this.site}/${page}?s=${encodeURIComponent(searchTerm)}`;
     const html = await fetchApi(url).then(r => r.text());
-    // Search also returns manga (/manga/); keep only novels.
+
     return this.parseList(html);
   }
 }
